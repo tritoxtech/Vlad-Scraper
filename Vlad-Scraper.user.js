@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Tritox - Sales Pipeline All Accounts Export
 // @namespace    https://tritoxtechnologies.com/
-// @version      1.3.4
+// @version      1.3.6
 // @description  Collect New-stage leads, addresses and emails from selected Jordan Smith filters.
 // @match        https://app.agencyzoom.com/referral/pipeline*
 // @run-at       document-idle
@@ -97,6 +97,14 @@
       if (!col || !pageInfo(col) || columnBusy(col)) {
         stableSince = Date.now(); return false;
       }
+      const info = pageInfo(col);
+      const countText = clean(col.querySelector('.dd-header-counter h4')?.textContent).replace(/,/g, '');
+      const nonemptyStage = /^\d+$/.test(countText) && Number(countText) > 0;
+      // An invalid inherited page must be allowed through so we can navigate back.
+      // A valid page in a nonempty stage must load its cards before collection.
+      if (info.page <= info.pages && nonemptyStage && !cardRows(col).length) {
+        stableSince = Date.now(); return false;
+      }
       const sig = pageSignature(col);
       if (sig !== signature) { signature = sig; stableSince = Date.now(); }
       // Identical cards (including two empty accounts) are valid after switching.
@@ -131,7 +139,7 @@
         .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
   }
 
-  async function clickPageArrow(direction) {
+  async function clickPageArrow(direction, navigationOnly = false) {
     const col = getNewColumn();
     const before = pageInfo(col);
     if (!col || !before) throw Error('New column pagination was not found.');
@@ -154,11 +162,12 @@
         if (info.page !== before.page || cards !== oldCards || busy) sawChange = true;
         // Never accept an accidental double page advance and silently skip leads.
         const expected = Math.max(1, Math.min(before.page + step, info.pages));
-        if (info.page > before.page + 1 || (direction === 'prev' && info.page < before.page - 1 && info.page !== info.pages))
+        if (!navigationOnly && (info.page > before.page + 1 || (direction === 'prev' && info.page < before.page - 1 && info.page !== info.pages)))
           throw Error('Pagination jumped more than one page. Rows retained; click Resume to return to the saved page.');
-        const moved = info.page === expected && (info.page !== before.page || info.pages < before.pages);
+        const recoveryStep = navigationOnly && direction === 'prev' && info.page < before.page;
+        const moved = recoveryStep || (info.page === expected && (info.page !== before.page || info.pages < before.pages));
         // Page labels can update before cards. Wait for the cards as well.
-        if (moved && cards !== oldCards && !busy) {
+        if (moved && (navigationOnly || cards !== oldCards) && !busy) {
           const key = `${info.page}:${cards}`;
           if (key !== stableKey) { stableKey = key; stableSince = Date.now(); }
           if (Date.now() - stableSince >= 1200) return true;
@@ -183,9 +192,8 @@
       const initial = pageInfo();
       if (!initial) throw Error('Could not read the current page.');
       checkpoint.scan = {
-        page: initial.page, phase: 0, steps: 0, local: new Map(),
-        directions: initial.page > 1 && initial.page < initial.pages
-          ? ['prev', 'next'] : [initial.page > 1 ? 'prev' : 'next']
+        page: 1, phase: 0, steps: 0, local: new Map(),
+        directions: ['next']
       };
     }
     const scan = checkpoint.scan;
@@ -198,9 +206,13 @@
       if (!info) throw Error('Could not read pagination while resuming.');
       const target = Math.min(scan.page, info.pages);
       if (info.page === target) break;
-      if (++seekSteps > 1000 || !await clickPageArrow(info.page < target ? 'next' : 'prev'))
+      setStatus(`${accountCfg.filter}: moving to ${scan.local.size ? 'saved page ' + target : 'page 1 before collection'} (${info.page}/${info.pages})…`);
+      if (++seekSteps > 1000 || !await clickPageArrow(info.page < target ? 'next' : 'prev', true))
         throw Error('Could not return to the saved page. Keep this pipeline open and try Resume.');
     }
+    // Navigation can pass blank inherited pages (for example 6/4 -> 5/4).
+    // Before reading anything, require the destination's cards to finish loading.
+    await waitForFilterLoaded(accountCfg.filter);
     // Include unfinished contacts even if a lead has since left the visible page.
     await enrichContacts([...scan.local.values()].filter(row => row.contactState === 'pending'), accountCfg.account + ' · resuming');
     for (; scan.phase < scan.directions.length; scan.phase++) {
@@ -325,7 +337,7 @@
   const launcher = document.createElement('button');
   launcher.id = 'tritox-sales-export-launcher';
   launcher.type = 'button';
-  launcher.textContent = 'Collect All Accounts';
+  launcher.textContent = 'Collect Leads';
   launcher.style.cssText = 'position:fixed;left:335px;top:18px;z-index:2147483647;border:0;border-radius:8px;padding:10px 16px;background:#245be0;color:#fff;font:bold 14px Arial;cursor:pointer;box-shadow:0 2px 8px #0002';
   document.body.appendChild(launcher);
 
@@ -333,8 +345,12 @@
   panel.id = 'tritox-sales-export-panel';
   panel.style.cssText = 'display:none;position:fixed;right:16px;top:75px;width:390px;max-height:86vh;overflow:auto;z-index:2147483647;background:#fff;color:#172b4d;border:2px solid #245be0;border-radius:12px;padding:16px;box-shadow:0 6px 30px #0004;font:14px/1.45 Arial';
   panel.innerHTML = `
-    <div style="font-weight:700;font-size:16px;margin-bottom:8px">Tritox · Sales Pipeline Export 1.3.4</div>
+    <div style="font-weight:700;font-size:16px;margin-bottom:8px">Tritox · Sales Pipeline Export 1.3.6</div>
     <div style="font-size:12px;color:#596b86;margin-bottom:12px">Workflow 18913 · New stage only</div>
+    <label>Account to collect<br><select id="tx-account-select" style="width:100%;padding:8px;margin:4px 0 12px">
+      <option value="all">All Accounts</option>
+      ${ACCOUNTS.map(cfg => `<option value="${cfg.filter}">${cfg.filter} — ${cfg.account}</option>`).join('')}
+    </select></label>
     <label>Date for Sheet A<br><input id="tx-date" type="date" style="width:100%;padding:7px;box-sizing:border-box;margin-top:4px"></label>
     <div style="margin:12px 0;padding:10px;background:#f3f6fc;border-radius:8px;font-size:12px">
       Jordan Smith 3 → Baburaj<br>
@@ -345,7 +361,7 @@
       Jordan Smith 17 → Parthiparaj
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button id="tx-start" type="button">Collect All Accounts</button>
+      <button id="tx-start" type="button">Collect Leads</button>
       <button id="tx-resume" type="button" disabled>Resume</button>
       <button id="tx-stop" type="button" disabled>Stop</button>
       <button id="tx-close" type="button">Close</button>
@@ -407,20 +423,29 @@
   $('#tx-close').onclick = () => { panel.style.display = 'none'; };
   $('#tx-stop').onclick = () => { stopped = true; setStatus('Stopping…'); };
 
+  function selectedAccounts(value) {
+    return value === 'all' ? ACCOUNTS.slice() : ACCOUNTS.filter(cfg => cfg.filter === value);
+  }
+
   async function runCollection(resume) {
     if (running) return;
     if (!workflowIsCorrect()) { setStatus('Open Sales Pipeline workflowId=18913 first.'); return; }
     if (resume && !checkpoint) return;
+    if (resume) $('#tx-account-select').value = checkpoint.selection;
     if (!resume) {
+      const selection = $('#tx-account-select').value;
+      const accounts = selectedAccounts(selection);
+      if (!accounts.length) { setStatus('Choose an account first.'); return; }
       if (!$('#tx-date').value) { setStatus('Choose the sheet date first.'); return; }
       if (collected.size && !confirm('Start a new run and clear the collected rows? Copy or download them first if needed.')) return;
       collected = new Map(); exportRows = []; detailIssues = [];
       contactCache.clear(); consecutiveFailures = 0; detailsDisabled = false;
       const [y,m,d] = $('#tx-date').value.split('-');
       runDate = `${m}/${d}/${y}`;
-      checkpoint = { index:0, scan:null, summaries:[] };
+      checkpoint = { index:0, scan:null, summaries:[], accounts, selection };
     }
     running = true; stopped = false;
+    $('#tx-account-select').disabled = true;
     $('#tx-date').disabled = true;
     $('#tx-start').disabled = true;
     $('#tx-resume').disabled = true;
@@ -428,9 +453,9 @@
     $('#tx-output').style.display = 'none';
     refreshExport();
     try {
-      while (checkpoint.index < ACCOUNTS.length) {
+      while (checkpoint.index < checkpoint.accounts.length) {
         if (stopped) throw Error('Stopped by user.');
-        const cfg = ACCOUNTS[checkpoint.index];
+        const cfg = checkpoint.accounts[checkpoint.index];
         setStatus(`${resume ? 'Resuming' : 'Collecting'} ${cfg.filter}…`);
         const count = await scrapeCurrentFilter(cfg, collected);
         checkpoint.summaries.push(`${cfg.account}: ${count}`);
@@ -445,6 +470,7 @@
       setStatus(`Stopped: ${err.message} ${exportRows.length} rows retained. Click Resume to continue, or copy/download now.`);
     } finally {
       running = false;
+      $('#tx-account-select').disabled = false;
       refreshExport();
       $('#tx-date').disabled = !!checkpoint;
       $('#tx-start').disabled = false;
